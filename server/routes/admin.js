@@ -66,7 +66,18 @@ router.get('/stats', authenticateToken, requireAdmin, (req, res) => {
 router.get('/plugins', authenticateToken, requireAdmin, (req, res) => {
   try {
     const plugins = db.all('SELECT * FROM plugins ORDER BY created_at DESC');
-    res.json({ plugins: plugins.map(p => ({ ...p, images: p.images ? JSON.parse(p.images) : [] })) });
+    
+    // Get download_url from latest version for each plugin
+    const pluginsWithDownload = plugins.map(p => {
+      const latestVersion = db.get('SELECT download_url FROM plugin_versions WHERE plugin_id = ? ORDER BY created_at DESC LIMIT 1', [p.id]);
+      return { 
+        ...p, 
+        images: p.images ? JSON.parse(p.images) : [],
+        download_url: latestVersion?.download_url || ''
+      };
+    });
+    
+    res.json({ plugins: pluginsWithDownload });
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch plugins' });
   }
@@ -110,19 +121,46 @@ router.post('/plugins', authenticateToken, requireAdmin, async (req, res) => {
 // Update plugin
 router.put('/plugins/:id', authenticateToken, requireAdmin, (req, res) => {
   try {
-    const { name, description, short_description, category, price, mc_versions, images } = req.body;
+    const { name, description, short_description, category, type, price, mc_versions, images, download_url } = req.body;
     const is_free = !price || price === 0 ? 1 : 0;
 
     db.run(
-      `UPDATE plugins SET name = ?, description = ?, short_description = ?, category = ?, 
+      `UPDATE plugins SET name = ?, description = ?, short_description = ?, category = ?, type = ?,
        price = ?, is_free = ?, mc_versions = ?, images = ?, updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [name, description, short_description, category, price || 0, is_free, mc_versions, JSON.stringify(images || []), req.params.id]
+      [name, description, short_description, category, type || 'plugin', price || 0, is_free, mc_versions, JSON.stringify(images || []), req.params.id]
     );
 
+    // Update or create latest version's download_url
+    if (download_url) {
+      const latestVersion = db.get('SELECT * FROM plugin_versions WHERE plugin_id = ? ORDER BY created_at DESC LIMIT 1', [req.params.id]);
+      if (latestVersion) {
+        db.run('UPDATE plugin_versions SET download_url = ? WHERE id = ?', [download_url, latestVersion.id]);
+      } else {
+        // Create initial version if none exists
+        const plugin = db.get('SELECT current_version FROM plugins WHERE id = ?', [req.params.id]);
+        db.run(
+          `INSERT INTO plugin_versions (plugin_id, version, changelog, update_type, download_url)
+           VALUES (?, ?, ?, ?, ?)`,
+          [req.params.id, plugin?.current_version || '1.0.0', 'Initial release', 'major', download_url]
+        );
+      }
+    }
+
     const plugin = db.get('SELECT * FROM plugins WHERE id = ?', [req.params.id]);
-    res.json({ plugin: { ...plugin, images: plugin.images ? JSON.parse(plugin.images) : [] } });
+    
+    // Get latest version's download_url
+    const latestVersion = db.get('SELECT download_url FROM plugin_versions WHERE plugin_id = ? ORDER BY created_at DESC LIMIT 1', [req.params.id]);
+    
+    res.json({ 
+      plugin: { 
+        ...plugin, 
+        images: plugin.images ? JSON.parse(plugin.images) : [],
+        download_url: latestVersion?.download_url || ''
+      } 
+    });
   } catch (error) {
+    console.error('Update plugin error:', error);
     res.status(500).json({ error: 'Failed to update plugin' });
   }
 });
